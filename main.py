@@ -1,99 +1,81 @@
-# Databricks notebook source
-# MAGIC %pip install xlsxwriter
-# MAGIC %restart_python
+"""Recover Chinese text stored as UTF-8 bytes in VARCHAR (Latin) columns.
 
-# COMMAND ----------
+SQL path : columns arrive as VARBINARY bytes -> decode_bytes()
+CSV path : columns arrive as garbled strings ("æœ‰é™å…¬å¸") -> fix_mojibake()
+Each returns (text, flag); flag is "" when nothing needed fixing.
+"""
+import re
 
-import xlsxwriter, shutil, os
+import pandas as pd
 
-# ---------------- CONFIG ----------------
-OUT_DIR  = "/Volumes/training_sandbox_dev/msof_direct/files"
-MAX_ROWS = 1_000_000          # rows per Excel file (Excel limit 1,048,576)
-TMP_DIR  = "/tmp"
-# ----------------------------------------
-
-QUERIES = {
-    # BvD ID contains '*'  -> direct_id
-    "direct_id": """
-        SELECT BvD_ID_number
-        FROM prd_bronze_orbis.orbis.legal_info AS legal_info
-        WHERE legal_info.Information_provider = 'BvD ownership database'
-          AND BvD_ID_number LIKE '%*%'
-    """,
-    # BvD ID without '*'   -> non_direct
-    "non_direct": """
-        SELECT BvD_ID_number
-        FROM prd_bronze_orbis.orbis.legal_info AS legal_info
-        WHERE legal_info.Information_provider = 'BvD ownership database'
-          AND BvD_ID_number NOT LIKE '%*%'
-    """,
-}
-
-# COMMAND ----------
-
-def _clean(v):
-    # xlsxwriter handles str/int/float/None; cast anything else (Decimal, date...) to str
-    return v if v is None or isinstance(v, (str, int, float)) else str(v)
+_CJK = re.compile(r"[㐀-鿿]")
+_WIDE = re.compile(r"[　-〿㐀-鿿＀-￯]")   # CJK + full-width punctuation
+_MOJIBAKE_HINT =re.compile(r"[À-ÿ][\u0080-ÿŒ-˜–-™]")
 
 
-def export_to_excel(df, base_name):
-    """Stream a Spark DF into Excel files of MAX_ROWS each.
-    File 1 = <base_name>.xlsx, then <base_name>_part2.xlsx, _part3.xlsx ...
-    Returns (total_rows, list_of_files)."""
-    cols = df.columns
-    files = []
-    state = {}
+def _clean(text: str):
+    text = text.replace("\x00", "").strip()
+    return text or pd.NA
 
-    def open_part(p):
-        name = f"{base_name}.xlsx" if p == 1 else f"{base_name}_part{p}.xlsx"
-        tmp_path = os.path.join(TMP_DIR, name)
-        wb = xlsxwriter.Workbook(tmp_path, {"constant_memory": True})
-        ws = wb.add_worksheet("data")
-        ws.write_row(0, 0, cols)
-        state.update(wb=wb, ws=ws, tmp=tmp_path, name=name)
 
-    def close_part():
-        state["wb"].close()
-        dest = os.path.join(OUT_DIR, state["name"])
-        shutil.copyfile(state["tmp"], dest)   # /tmp -> Volume
-        os.remove(state["tmp"])
-        files.append(dest)
+_BAD = re.compile(r"[\x00-\x08\x0a-\x1f\x7f\ue000-\uf8ff\ufffd]")   # controls, private use
 
-    part, row_in_part, total = 1, 0, 0
-    open_part(part)
 
-    for r in df.toLocalIterator(prefetchPartitions=True):
-        if row_in_part == MAX_ROWS:          # current file full -> start next part
-            close_part()
-            part += 1
-            row_in_part = 0
-            open_part(part)
-        state["ws"].write_row(row_in_part + 1, 0, [_clean(v) for v in r])
-        row_in_part += 1
-        total += 1
+def _looks_ok(text: str) -> bool:
+    return not _BAD.search(text)
 
-    close_part()
-    return total, files
 
-# COMMAND ----------
+def decode_bytes(value):
+    """VARBINARY from SQL Server -> (text, flag).
+    VARCHAR columns hold UTF-8 (sometimes GBK); NVARCHAR columns cast to UTF-16-LE."""
+    if value is None or (isinstance(value, float) and pd.isna(value)):
+        return pd.NA, ""
+    if isinstance(value, str):                     # already text
+        return fix_mojibake(value)
+    b = bytes(value)
+    if not b:
+        return pd.NA, ""
+    try:
+        text = b.decode("utf-8")
+        if _looks_ok(text):
+            return _clean(text), ("utf8_decoded" if _CJK.search(text) else "")
+    except UnicodeDecodeError:
+        text = None
+    if len(b) % 2 == 0:
+        try:
+            t16 = b.decode("utf-16-le")
+            if _looks_ok(t16):
+                return _clean(t16), ""
+        except UnicodeDecodeError:
+            pass
+    if text is not None:                           # valid UTF-8 with odd control chars
+        return _clean(text), ("utf8_decoded" if _CJK.search(text) else "")
+    try:
+        return _clean(b.decode("gb18030")), "gbk_decoded"
+    except UnicodeDecodeError:
+        return _clean(b.decode("utf-8", errors="replace")), "unrecoverable"
 
-os.makedirs(OUT_DIR, exist_ok=True)
-results = {}
 
-for base_name, sql in QUERIES.items():
-    print(f"Running '{base_name}' ...")
-    df = spark.sql(sql)
-    total, files = export_to_excel(df, base_name)
-    results[base_name] = (total, files)
-    print(f"  done -> {total:,} rows in {len(files)} file(s)")
+def _to_cp1252_bytes(text: str) -> bytes:
+    out = bytearray()
+    for ch in text:
+        if ord(ch) < 256:
+            out.append(ord(ch))                    # incl. the 5 bytes cp1252 leaves undefined
+        else:
+            out += ch.encode("cp1252")             # € ‚ ƒ „ … † ‡ ˆ ‰ Š ‹ Œ Ž ‘ ’ “ ” • – — ˜ ™ š › œ ž Ÿ
+    return bytes(out)
 
-# COMMAND ----------
 
-print("=" * 55)
-print("SUMMARY")
-print("=" * 55)
-for base_name, (total, files) in results.items():
-    print(f"\n{base_name.upper()}  |  Total count: {total:,}")
-    for f in files:
-        print(f"   {f}")
-print("\nGrand total:", f"{sum(t for t, _ in results.values()):,}")
+def fix_mojibake(text):
+    """Garbled string -> (text, flag). Leaves good text untouched."""
+    if text is None or (isinstance(text, float) and pd.isna(text)) or text is pd.NA:
+        return pd.NA, ""
+    text = str(text)
+    if _CJK.search(text) or not _MOJIBAKE_HINT.search(text):
+        return _clean(text), ""
+    try:
+        fixed = _to_cp1252_bytes(text).decode("utf-8")
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        return _clean(text), "unrecoverable"
+    return (_clean(fixed), "mojibake_fixed") if _WIDE.search(fixed) else (_clean(text), "")
+    
