@@ -9,6 +9,7 @@ Source:
 Requires: pip install pyodbc pandas xlsxwriter
 """
 
+import time
 import warnings
 
 import pandas as pd
@@ -23,35 +24,49 @@ CONN_STR = (
     "DRIVER={ODBC Driver 17 for SQL Server};"
     f"SERVER={SERVER};DATABASE={DATABASE};Trusted_Connection=yes;"
 )
-MAX_ROWS = 1_000_000  # Excel limit 1,048,576 -> safe margin
+MAX_ROWS = 1_000_000     # Excel limit 1,048,576 -> safe margin
+CHUNK = 100_000          # Level 2 fetch chunk size (progress ke liye)
+USE_NOLOCK = True        # read-only report: locks pe wait nahi karega
 # ----------------------------------------
 
-# Level 1: given id ke direct children
-SQL_LEVEL1 = """
-SELECT DISTINCT
-    l.parentid  AS parent_id,
-    p.name      AS parent_name,
-    l.childid   AS child_id,
-    c.name      AS child_name
-FROM links l
-LEFT JOIN companies p ON p.id = l.parentid
-LEFT JOIN companies c ON c.id = l.childid
-WHERE l.parentid = ?
+NL = "WITH (NOLOCK)" if USE_NOLOCK else ""
+
+SQL_ROOT = f"SELECT name FROM companies {NL} WHERE id = ?"
+
+# Level 1 child ids -> temp table (same session me reuse hoga)
+SQL_TEMP = f"""
+IF OBJECT_ID('tempdb..#l1') IS NOT NULL DROP TABLE #l1;
+SELECT DISTINCT childid INTO #l1 FROM links {NL} WHERE parentid = ?;
+CREATE CLUSTERED INDEX ix_l1 ON #l1(childid);
 """
 
-# Level 2: level-1 children ke children
-SQL_LEVEL2 = """
-SELECT DISTINCT
+SQL_LEVEL1 = f"""
+SELECT
+    ?          AS parent_id,
+    p.name     AS parent_name,
+    t.childid  AS child_id,
+    c.name     AS child_name
+FROM #l1 t
+LEFT JOIN companies c {NL} ON c.id = t.childid
+LEFT JOIN companies p {NL} ON p.id = ?
+"""
+
+SQL_LEVEL2 = f"""
+SELECT
     l2.parentid AS parent_id,
     p.name      AS parent_name,
     l2.childid  AS child_id,
     c.name      AS child_name
-FROM links l1
-JOIN links l2         ON l2.parentid = l1.childid
-LEFT JOIN companies p ON p.id = l2.parentid
-LEFT JOIN companies c ON c.id = l2.childid
-WHERE l1.parentid = ?
+FROM #l1 t
+JOIN links l2 {NL}          ON l2.parentid = t.childid
+LEFT JOIN companies p {NL}  ON p.id = l2.parentid
+LEFT JOIN companies c {NL}  ON c.id = l2.childid
 """
+
+
+def log(msg, t0=None):
+    extra = f"  ({time.time() - t0:.1f}s)" if t0 else ""
+    print(f"[{time.strftime('%H:%M:%S')}] {msg}{extra}", flush=True)
 
 
 def write_split(writer, df, base_name):
@@ -71,34 +86,56 @@ def main():
         print("ID khaali hai.")
         return
 
-    with pyodbc.connect(CONN_STR) as conn:
-        root_name = pd.read_sql(
-            "SELECT name FROM companies WHERE id = ?", conn, params=[root_id]
-        )
-        lvl1 = pd.read_sql(SQL_LEVEL1, conn, params=[root_id])
-        lvl2 = pd.read_sql(SQL_LEVEL2, conn, params=[root_id])
+    t_all = time.time()
+    log("Connecting...")
+    with pyodbc.connect(CONN_STR, autocommit=True) as conn:
+        log("Connected")
 
-    name = root_name["name"].iloc[0] if not root_name.empty else "N/A"
-    print(f"Root: {root_id} | {name}")
-    print(f"Level 1 children : {len(lvl1)}")
-    print(f"Level 2 children : {len(lvl2)}")
+        t0 = time.time()
+        root = pd.read_sql(SQL_ROOT, conn, params=[root_id])
+        name = root["name"].iloc[0] if not root.empty else "N/A"
+        log(f"Root: {root_id} | {name}", t0)
+
+        t0 = time.time()
+        conn.cursor().execute(SQL_TEMP, root_id)
+        log("Level 1 ids -> temp table", t0)
+
+        t0 = time.time()
+        lvl1 = pd.read_sql(SQL_LEVEL1, conn, params=[root_id, root_id])
+        log(f"Level 1 children : {len(lvl1):,}", t0)
+
+        t0 = time.time()
+        parts, n = [], 0
+        for chunk in pd.read_sql(SQL_LEVEL2, conn, chunksize=CHUNK):
+            parts.append(chunk)
+            n += len(chunk)
+            log(f"  Level 2 fetched {n:,} rows", t0)
+        lvl2 = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(
+            columns=["parent_id", "parent_name", "child_id", "child_name"]
+        )
+        lvl2 = lvl2.drop_duplicates()
+        log(f"Level 2 children : {len(lvl2):,}", t0)
 
     lvl1 = lvl1.sort_values(["child_name"], na_position="last")
     lvl2 = lvl2.sort_values(["parent_name", "child_name"], na_position="last")
 
+    t0 = time.time()
     out_file = f"children_{root_id}.xlsx"
-    print("Writing Excel...")
+    log("Writing Excel...")
     with pd.ExcelWriter(out_file, engine="xlsxwriter") as writer:
         write_split(writer, lvl1, "Level1_Children")
         write_split(writer, lvl2, "Level2_Children")
         for ws in writer.sheets.values():
             ws.set_column(0, 3, 30)
-    print(f"Saved -> {out_file}")
+    log(f"Saved -> {out_file}", t0)
 
     if len(lvl2) > MAX_ROWS:
+        t0 = time.time()
         csv_file = f"children_{root_id}_level2.csv"
         lvl2.to_csv(csv_file, index=False, encoding="utf-8-sig")
-        print(f"Saved -> {csv_file}")
+        log(f"Saved -> {csv_file}", t0)
+
+    log("Done", t_all)
 
 
 if __name__ == "__main__":
