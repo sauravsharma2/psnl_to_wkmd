@@ -1,81 +1,85 @@
-"""Recover Chinese text stored as UTF-8 bytes in VARCHAR (Latin) columns.
-
-SQL path : columns arrive as VARBINARY bytes -> decode_bytes()
-CSV path : columns arrive as garbled strings ("æœ‰é™å…¬å¸") -> fix_mojibake()
-Each returns (text, flag); flag is "" when nothing needed fixing.
 """
-import re
+Ek ID do -> uske saare direct children (Sheet 1) aur un children ke children (Sheet 2)
+Excel me export.
 
+Source:
+    links     (parentid, childid)
+    companies (id, name)
+"""
+
+import pyodbc
 import pandas as pd
 
-_CJK = re.compile(r"[㐀-鿿]")
-_WIDE = re.compile(r"[　-〿㐀-鿿＀-￯]")   # CJK + full-width punctuation
-_MOJIBAKE_HINT =re.compile(r"[À-ÿ][\u0080-ÿŒ-˜–-™]")
+# ---------------- CONFIG ----------------
+SERVER = "YOUR_SERVER_NAME"
+DATABASE = "YOUR_DATABASE_NAME"
+CONN_STR = (
+    "DRIVER={ODBC Driver 17 for SQL Server};"
+    f"SERVER={SERVER};DATABASE={DATABASE};Trusted_Connection=yes;"
+)
+# ----------------------------------------
+
+# Level 1: given id ke direct children
+SQL_LEVEL1 = """
+SELECT DISTINCT
+    l.parentid  AS parent_id,
+    p.name      AS parent_name,
+    l.childid   AS child_id,
+    c.name      AS child_name
+FROM links l
+LEFT JOIN companies p ON p.id = l.parentid
+LEFT JOIN companies c ON c.id = l.childid
+WHERE l.parentid = ?
+"""
+
+# Level 2: level-1 children ke children
+SQL_LEVEL2 = """
+SELECT DISTINCT
+    l2.parentid AS parent_id,
+    p.name      AS parent_name,
+    l2.childid  AS child_id,
+    c.name      AS child_name
+FROM links l1
+JOIN links l2       ON l2.parentid = l1.childid
+LEFT JOIN companies p ON p.id = l2.parentid
+LEFT JOIN companies c ON c.id = l2.childid
+WHERE l1.parentid = ?
+"""
 
 
-def _clean(text: str):
-    text = text.replace("\x00", "").strip()
-    return text or pd.NA
+def main():
+    root_id = input("Enter ID: ").strip()
+    if not root_id:
+        print("ID khaali hai.")
+        return
+
+    with pyodbc.connect(CONN_STR) as conn:
+        root_name = pd.read_sql("SELECT name FROM companies WHERE id = ?", conn, params=[root_id])
+        lvl1 = pd.read_sql(SQL_LEVEL1, conn, params=[root_id])
+        lvl2 = pd.read_sql(SQL_LEVEL2, conn, params=[root_id])
+
+    name = root_name["name"].iloc[0] if not root_name.empty else "N/A"
+    print(f"Root: {root_id} | {name}")
+    print(f"Level 1 children : {len(lvl1)}")
+    print(f"Level 2 children : {len(lvl2)}")
+
+    lvl1 = lvl1.sort_values(["child_name"], na_position="last")
+    lvl2 = lvl2.sort_values(["parent_name", "child_name"], na_position="last")
+
+    out_file = f"children_{root_id}.xlsx"
+    with pd.ExcelWriter(out_file, engine="openpyxl") as writer:
+        lvl1.to_excel(writer, sheet_name="Level1_Children", index=False)
+        lvl2.to_excel(writer, sheet_name="Level2_Children", index=False)
+
+        # auto column width
+        for ws in writer.sheets.values():
+            for col in ws.columns:
+                width = max(len(str(c.value)) if c.value is not None else 0 for c in col)
+                ws.column_dimensions[col[0].column_letter].width = min(width + 2, 60)
+
+    print(f"Saved -> {out_file}")
 
 
-_BAD = re.compile(r"[\x00-\x08\x0a-\x1f\x7f\ue000-\uf8ff\ufffd]")   # controls, private use
-
-
-def _looks_ok(text: str) -> bool:
-    return not _BAD.search(text)
-
-
-def decode_bytes(value):
-    """VARBINARY from SQL Server -> (text, flag).
-    VARCHAR columns hold UTF-8 (sometimes GBK); NVARCHAR columns cast to UTF-16-LE."""
-    if value is None or (isinstance(value, float) and pd.isna(value)):
-        return pd.NA, ""
-    if isinstance(value, str):                     # already text
-        return fix_mojibake(value)
-    b = bytes(value)
-    if not b:
-        return pd.NA, ""
-    try:
-        text = b.decode("utf-8")
-        if _looks_ok(text):
-            return _clean(text), ("utf8_decoded" if _CJK.search(text) else "")
-    except UnicodeDecodeError:
-        text = None
-    if len(b) % 2 == 0:
-        try:
-            t16 = b.decode("utf-16-le")
-            if _looks_ok(t16):
-                return _clean(t16), ""
-        except UnicodeDecodeError:
-            pass
-    if text is not None:                           # valid UTF-8 with odd control chars
-        return _clean(text), ("utf8_decoded" if _CJK.search(text) else "")
-    try:
-        return _clean(b.decode("gb18030")), "gbk_decoded"
-    except UnicodeDecodeError:
-        return _clean(b.decode("utf-8", errors="replace")), "unrecoverable"
-
-
-def _to_cp1252_bytes(text: str) -> bytes:
-    out = bytearray()
-    for ch in text:
-        if ord(ch) < 256:
-            out.append(ord(ch))                    # incl. the 5 bytes cp1252 leaves undefined
-        else:
-            out += ch.encode("cp1252")             # € ‚ ƒ „ … † ‡ ˆ ‰ Š ‹ Œ Ž ‘ ’ “ ” • – — ˜ ™ š › œ ž Ÿ
-    return bytes(out)
-
-
-def fix_mojibake(text):
-    """Garbled string -> (text, flag). Leaves good text untouched."""
-    if text is None or (isinstance(text, float) and pd.isna(text)) or text is pd.NA:
-        return pd.NA, ""
-    text = str(text)
-    if _CJK.search(text) or not _MOJIBAKE_HINT.search(text):
-        return _clean(text), ""
-    try:
-        fixed = _to_cp1252_bytes(text).decode("utf-8")
-    except (UnicodeEncodeError, UnicodeDecodeError):
-        return _clean(text), "unrecoverable"
-    return (_clean(fixed), "mojibake_fixed") if _WIDE.search(fixed) else (_clean(text), "")
+if __name__ == "__main__":
+    main()
     
