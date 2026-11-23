@@ -31,24 +31,30 @@ USE_NOLOCK = True        # read-only report: locks pe wait nahi karega
 
 NL = "WITH (NOLOCK)" if USE_NOLOCK else ""
 
-SQL_ROOT = f"SELECT name FROM companies {NL} WHERE id = ?"
+# pyodbc Python str ko NVARCHAR bhejta hai; column VARCHAR ho to index use nahi hota
+# (full scan -> bahut slow). Isliye param ko VARCHAR me cast kar rahe hain.
+P = "CAST(? AS VARCHAR(100))"
 
-# Level 1 child ids -> temp table (same session me reuse hoga)
-SQL_TEMP = f"""
-IF OBJECT_ID('tempdb..#l1') IS NOT NULL DROP TABLE #l1;
-SELECT DISTINCT childid INTO #l1 FROM links {NL} WHERE parentid = ?;
-CREATE CLUSTERED INDEX ix_l1 ON #l1(childid);
-"""
+SQL_ROOT = f"SELECT name FROM companies {NL} WHERE id = {P}"
+
+# Temp table: CREATE bina params ke (warna sp_executesql scope ke saath drop ho jata hai),
+# phir INSERT params ke saath.
+SQL_TEMP_STEPS = [
+    ("IF OBJECT_ID('tempdb..#l1') IS NOT NULL DROP TABLE #l1;", False),
+    ("SELECT TOP 0 childid INTO #l1 FROM links;", False),
+    (f"INSERT INTO #l1 (childid) SELECT DISTINCT childid FROM links {NL} WHERE parentid = {P};", True),
+    ("CREATE CLUSTERED INDEX ix_l1 ON #l1(childid);", False),
+]
 
 SQL_LEVEL1 = f"""
 SELECT
-    ?          AS parent_id,
+    {P}        AS parent_id,
     p.name     AS parent_name,
     t.childid  AS child_id,
     c.name     AS child_name
 FROM #l1 t
 LEFT JOIN companies c {NL} ON c.id = t.childid
-LEFT JOIN companies p {NL} ON p.id = ?
+LEFT JOIN companies p {NL} ON p.id = {P}
 """
 
 SQL_LEVEL2 = f"""
@@ -97,7 +103,13 @@ def main():
         log(f"Root: {root_id} | {name}", t0)
 
         t0 = time.time()
-        conn.cursor().execute(SQL_TEMP, root_id)
+        cur = conn.cursor()
+        for sql, needs_param in SQL_TEMP_STEPS:
+            if needs_param:
+                cur.execute(sql, root_id)
+            else:
+                cur.execute(sql)
+        cur.close()
         log("Level 1 ids -> temp table", t0)
 
         t0 = time.time()
