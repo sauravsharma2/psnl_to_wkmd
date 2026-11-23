@@ -1,14 +1,20 @@
 """
-Ek ID do -> uske saare direct children (Sheet 1) aur un children ke children (Sheet 2)
-Excel me export.
+Ek ID do -> uske saare direct children (Level 1) aur un children ke children (Level 2)
+Excel me export. Level 2 > 1M rows ho to multiple sheets me split + CSV backup.
 
 Source:
     links     (parentid, childid)
     companies (id, name)
+
+Requires: pip install pyodbc pandas xlsxwriter
 """
 
-import pyodbc
+import warnings
+
 import pandas as pd
+import pyodbc
+
+warnings.filterwarnings("ignore", message="pandas only supports SQLAlchemy")
 
 # ---------------- CONFIG ----------------
 SERVER = "YOUR_SERVER_NAME"
@@ -17,6 +23,7 @@ CONN_STR = (
     "DRIVER={ODBC Driver 17 for SQL Server};"
     f"SERVER={SERVER};DATABASE={DATABASE};Trusted_Connection=yes;"
 )
+MAX_ROWS = 1_000_000  # Excel limit 1,048,576 -> safe margin
 # ----------------------------------------
 
 # Level 1: given id ke direct children
@@ -40,11 +47,22 @@ SELECT DISTINCT
     l2.childid  AS child_id,
     c.name      AS child_name
 FROM links l1
-JOIN links l2       ON l2.parentid = l1.childid
+JOIN links l2         ON l2.parentid = l1.childid
 LEFT JOIN companies p ON p.id = l2.parentid
 LEFT JOIN companies c ON c.id = l2.childid
 WHERE l1.parentid = ?
 """
+
+
+def write_split(writer, df, base_name):
+    """MAX_ROWS se zyada ho to df ko multiple sheets me likho."""
+    if len(df) <= MAX_ROWS:
+        df.to_excel(writer, sheet_name=base_name, index=False)
+        return
+    for i, start in enumerate(range(0, len(df), MAX_ROWS), 1):
+        df.iloc[start:start + MAX_ROWS].to_excel(
+            writer, sheet_name=f"{base_name}_{i}", index=False
+        )
 
 
 def main():
@@ -54,7 +72,9 @@ def main():
         return
 
     with pyodbc.connect(CONN_STR) as conn:
-        root_name = pd.read_sql("SELECT name FROM companies WHERE id = ?", conn, params=[root_id])
+        root_name = pd.read_sql(
+            "SELECT name FROM companies WHERE id = ?", conn, params=[root_id]
+        )
         lvl1 = pd.read_sql(SQL_LEVEL1, conn, params=[root_id])
         lvl2 = pd.read_sql(SQL_LEVEL2, conn, params=[root_id])
 
@@ -67,17 +87,18 @@ def main():
     lvl2 = lvl2.sort_values(["parent_name", "child_name"], na_position="last")
 
     out_file = f"children_{root_id}.xlsx"
-    with pd.ExcelWriter(out_file, engine="openpyxl") as writer:
-        lvl1.to_excel(writer, sheet_name="Level1_Children", index=False)
-        lvl2.to_excel(writer, sheet_name="Level2_Children", index=False)
-
-        # auto column width
+    print("Writing Excel...")
+    with pd.ExcelWriter(out_file, engine="xlsxwriter") as writer:
+        write_split(writer, lvl1, "Level1_Children")
+        write_split(writer, lvl2, "Level2_Children")
         for ws in writer.sheets.values():
-            for col in ws.columns:
-                width = max(len(str(c.value)) if c.value is not None else 0 for c in col)
-                ws.column_dimensions[col[0].column_letter].width = min(width + 2, 60)
-
+            ws.set_column(0, 3, 30)
     print(f"Saved -> {out_file}")
+
+    if len(lvl2) > MAX_ROWS:
+        csv_file = f"children_{root_id}_level2.csv"
+        lvl2.to_csv(csv_file, index=False, encoding="utf-8-sig")
+        print(f"Saved -> {csv_file}")
 
 
 if __name__ == "__main__":
