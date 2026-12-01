@@ -1,89 +1,115 @@
-let
-    Source = DatabricksMultiCloud.Catalogs("dbc-25db401b-39a2.cloud.databricks.com", "/sql/1.0/warehouses/2d81cde05e292363",
-        [Catalog=null, Database=null, QueryTags=null, EnableAutomaticProxyDiscovery=null, Implementation="2.0", Protocol=null]),
-    prd_bronze_orbis_Database = Source{[Name="prd_bronze_orbis",Kind="Database"]}[Data],
-    Result = Value.NativeQuery(prd_bronze_orbis_Database,
-        "SELECT COALESCE(c.Country_ISO_code, '(null)') AS Country,
-                CASE WHEN l.BvD_ID_number LIKE '%*%' THEN 'Direct ID' ELSE 'IP Source' END AS IdType,
-                COUNT(*) AS Records
-         FROM prd_bronze_orbis.orbis.legal_info l
-         LEFT JOIN prd_bronze_orbis.orbis.contact_info c
-                ON c.BvD_ID_number = l.BvD_ID_number
-         WHERE l.Information_provider = 'BvD ownership database'
-         GROUP BY 1, 2",
-        null, [EnableFolding = true]),
-    Typed = Table.TransformColumnTypes(Result,
-        {{"Country", type text}, {"IdType", type text}, {"Records", Int64.Type}})
-in
-    Typed
+CREATE SCHEMA IF NOT EXISTS training_sandbox_dev.er_stats;
+
+-- Har snapshot ka summary (Power BI yahi padhega)
+CREATE TABLE IF NOT EXISTS training_sandbox_dev.er_stats.orbis_snapshot (
+  SnapshotDate DATE, Grain STRING, Country STRING, IdType STRING,
+  Total BIGINT, Added BIGINT, Removed BIGINT, IsBaseline BOOLEAN);
+
+-- Pichhle snapshot ki ID list, har grain (W/M/Y) ki alag
+CREATE TABLE IF NOT EXISTS training_sandbox_dev.er_stats.orbis_ids_last (
+  Grain STRING, BvD_ID_number STRING, Country STRING, IdType STRING)
+PARTITIONED BY (Grain);
+
+-- Jo IDs hate, unki list (baad me check karne ke liye)
+CREATE TABLE IF NOT EXISTS training_sandbox_dev.er_stats.orbis_removed_ids (
+  SnapshotDate DATE, Grain STRING, BvD_ID_number STRING, Country STRING, IdType STRING)
+;
+
+
+dbutils.widgets.text("grain", "AUTO")   # W, M, Y ya AUTO
+S = "training_sandbox_dev.er_stats"
+
+import calendar
+from datetime import datetime
+from zoneinfo import ZoneInfo
+today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+
+g = dbutils.widgets.get("grain").upper()
+if g == "AUTO":                          # month-end / year-end job ke liye
+    grains = []
+    if today.day == calendar.monthrange(today.year, today.month)[1]:
+        grains.append("M")
+    if today.month == 12 and today.day == 31:
+        grains.append("Y")
+else:
+    grains = [g]
+
+assert all(x in ("W", "M", "Y") for x in grains), "grain must be W, M, Y or AUTO"
+print("Date:", today, "Grains:", grains)
+if not grains:
+    dbutils.notebook.exit("Nothing to do today")
 
 
 
-let
-    Source = DatabricksMultiCloud.Catalogs("dbc-25db401b-39a2.cloud.databricks.com", "/sql/1.0/warehouses/2d81cde05e292363",
-        [Catalog=null, Database=null, EnableAutomaticProxyDiscovery=null]),
-    prd_bronze_orbis_Database = Source{[Name="prd_bronze_orbis",Kind="Database"]}[Data],
-    Result = Value.NativeQuery(prd_bronze_orbis_Database,
-        "SELECT make_date(CAST(lu.Addition_of_company_in_Orbis_year AS INT),
-                          CAST(lu.Addition_of_company_in_Orbis_month AS INT), 1) AS Addition_Month,
-                COALESCE(c.Country_ISO_code, '(null)') AS Country,
-                CASE WHEN l.BvD_ID_number LIKE '%*%' THEN 'Direct ID' ELSE 'IP Source' END AS IdType,
-                COUNT(*) AS Records
-         FROM prd_bronze_orbis.orbis.legal_info l
-         JOIN prd_bronze_orbis.orbis.last_updates lu
-              ON l.BvD_ID_number = lu.BvD_ID_number
-         LEFT JOIN prd_bronze_orbis.orbis.contact_info c
-              ON l.BvD_ID_number = c.BvD_ID_number
-         WHERE l.Information_provider = 'BvD ownership database'
-           AND lu.Addition_of_company_in_Orbis_year IS NOT NULL
-         GROUP BY 1, 2, 3",
-        null, [EnableFolding = true]),
-    Typed = Table.TransformColumnTypes(Result,
-        {{"Addition_Month", type date}, {"Country", type text}, {"IdType", type text}, {"Records", Int64.Type}})
-in
-    Typed
+spark.sql(f"""
+CREATE OR REPLACE TABLE {S}.orbis_ids_stage AS
+SELECT BvD_ID_number, MAX(Country) AS Country, MAX(IdType) AS IdType
+FROM (
+  SELECT l.BvD_ID_number,
+         COALESCE(c.Country_ISO_code, '(null)') AS Country,
+         CASE WHEN l.BvD_ID_number LIKE '%*%' THEN 'Direct ID' ELSE 'IP Source' END AS IdType
+  FROM prd_bronze_orbis.orbis.legal_info l
+  LEFT JOIN prd_bronze_orbis.orbis.contact_info c ON c.BvD_ID_number = l.BvD_ID_number
+  WHERE l.Information_provider = 'BvD ownership database'
+) t
+GROUP BY BvD_ID_number
+""")
+print(spark.table(f"{S}.orbis_ids_stage").count(), "IDs today")
 
 
 
-let
-    Source = DatabricksMultiCloud.Catalogs("dbc-25db401b-39a2.cloud.databricks.com", "/sql/1.0/warehouses/2d81cde05e292363",
-        [Catalog=null, Database=null, QueryTags=null, EnableAutomaticProxyDiscovery=null, Implementation="2.0", Protocol=null]),
-    prd_bronze_orbis_Database = Source{[Name="prd_bronze_orbis",Kind="Database"]}[Data],
-    Result = Value.NativeQuery(prd_bronze_orbis_Database,
-        "SELECT COALESCE(c.Country_ISO_code, '(null)') AS Country,
-                'Direct ID' AS IdType,
-                COUNT(*) AS Records
-         FROM prd_bronze_orbis.orbis.legal_info l
-         LEFT JOIN prd_bronze_orbis.orbis.contact_info c
-                ON c.BvD_ID_number = l.BvD_ID_number
-         WHERE l.Information_provider = 'BvD ownership database'
-           AND l.BvD_ID_number LIKE '%*%'
-         GROUP BY 1",
-        null, [EnableFolding = true]),
-    Typed = Table.TransformColumnTypes(Result,
-        {{"Country", type text}, {"IdType", type text}, {"Records", Int64.Type}})
-in
-    Typed
+for gr in grains:
+    done = spark.sql(f"""SELECT 1 FROM {S}.orbis_snapshot
+                         WHERE Grain='{gr}' AND SnapshotDate=DATE'{today}' LIMIT 1""").count()
+    if done:
+        print(gr, "already taken today, skipped"); continue
+
+    first = spark.sql(f"SELECT 1 FROM {S}.orbis_ids_last WHERE Grain='{gr}' LIMIT 1").count() == 0
+    fr = str(first).lower()
+
+    # 1) Removed IDs ki list
+    spark.sql(f"""
+    INSERT INTO {S}.orbis_removed_ids
+    SELECT DATE'{today}', '{gr}', p.BvD_ID_number, p.Country, p.IdType
+    FROM (SELECT * FROM {S}.orbis_ids_last WHERE Grain='{gr}') p
+    LEFT ANTI JOIN {S}.orbis_ids_stage c ON c.BvD_ID_number = p.BvD_ID_number
+    """)
+
+    # 2) Summary: Total, Added, Removed per Country x IdType
+    spark.sql(f"""
+    INSERT INTO {S}.orbis_snapshot
+    WITH cur  AS (SELECT * FROM {S}.orbis_ids_stage),
+         prev AS (SELECT BvD_ID_number, Country, IdType FROM {S}.orbis_ids_last WHERE Grain='{gr}'),
+         tot  AS (SELECT Country, IdType, COUNT(*) AS Total FROM cur GROUP BY Country, IdType),
+         ad   AS (SELECT c.Country, c.IdType, COUNT(*) AS Added
+                  FROM cur c LEFT ANTI JOIN prev p ON c.BvD_ID_number = p.BvD_ID_number
+                  GROUP BY c.Country, c.IdType),
+         rm   AS (SELECT p.Country, p.IdType, COUNT(*) AS Removed
+                  FROM prev p LEFT ANTI JOIN cur c ON c.BvD_ID_number = p.BvD_ID_number
+                  GROUP BY p.Country, p.IdType),
+         k    AS (SELECT Country, IdType FROM tot UNION SELECT Country, IdType FROM rm)
+    SELECT DATE'{today}', '{gr}', k.Country, k.IdType,
+           COALESCE(t.Total, 0),
+           CASE WHEN {fr} THEN NULL ELSE COALESCE(a.Added, 0) END,
+           CASE WHEN {fr} THEN NULL ELSE COALESCE(r.Removed, 0) END,
+           {fr}
+    FROM k
+    LEFT JOIN tot t ON t.Country = k.Country AND t.IdType = k.IdType
+    LEFT JOIN ad  a ON a.Country = k.Country AND a.IdType = k.IdType
+    LEFT JOIN rm  r ON r.Country = k.Country AND r.IdType = k.IdType
+    """)
+
+    # 3) Aaj ki list ko "pichhli list" bana do
+    spark.sql(f"DELETE FROM {S}.orbis_ids_last WHERE Grain='{gr}'")
+    spark.sql(f"""INSERT INTO {S}.orbis_ids_last
+                  SELECT '{gr}', BvD_ID_number, Country, IdType FROM {S}.orbis_ids_stage""")
+    print(gr, "snapshot saved", "(baseline)" if first else "
+
+")
 
 
 
 
-let
-    Source = DatabricksMultiCloud.Catalogs("dbc-25db401b-39a2.cloud.databricks.com", "/sql/1.0/warehouses/2d81cde05e292363",
-        [Catalog=null, Database=null, QueryTags=null, EnableAutomaticProxyDiscovery=null, Implementation="2.0", Protocol=null]),
-    prd_bronze_orbis_Database = Source{[Name="prd_bronze_orbis",Kind="Database"]}[Data],
-    Result = Value.NativeQuery(prd_bronze_orbis_Database,
-        "SELECT COALESCE(c.Country_ISO_code, '(null)') AS Country,
-                'IP Source' AS IdType,
-                COUNT(*) AS Records
-         FROM prd_bronze_orbis.orbis.legal_info l
-         LEFT JOIN prd_bronze_orbis.orbis.contact_info c
-                ON c.BvD_ID_number = l.BvD_ID_number
-         WHERE l.Information_provider = 'BvD ownership database'
-           AND l.BvD_ID_number NOT LIKE '%*%'
-         GROUP BY 1",
-        null, [EnableFolding = true]),
-    Typed = Table.TransformColumnTypes(Result,
-        {{"Country", type text}, {"IdType", type text}, {"Records", Int64.Type}})
-in
-    Typed
+SELECT SnapshotDate, Grain, SUM(Total) AS Total, SUM(Added) AS Added, SUM(Removed) AS Removed
+FROM training_sandbox_dev.er_stats.orbis_snapshot
+GROUP BY SnapshotDate, Grain ORDER BY SnapshotDate DESC, Grain;
