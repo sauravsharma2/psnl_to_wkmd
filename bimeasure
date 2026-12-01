@@ -1,13 +1,19 @@
-let
-    Source = DatabricksMultiCloud.Catalogs("dbc-25db401b-39a2.cloud.databricks.com", "/sql/1.0/warehouses/2d81cde05e292363",
-        [Catalog=null, Database=null, QueryTags=null, EnableAutomaticProxyDiscovery=null, Implementation="2.0", Protocol=null]),
-    Db = Source{[Name="training_sandbox_dev",Kind="Database"]}[Data],
-    Result = Value.NativeQuery(Db,
-        "SELECT SnapshotDate, Grain, Country, IdType, Total, Added, Removed, IsBaseline
-         FROM training_sandbox_dev.ownership_er_stats.orbis_snapshot",
-        null, [EnableFolding = true]),
-    Typed = Table.TransformColumnTypes(Result,
-        {{"SnapshotDate", type date}, {"Grain", type text}, {"Country", type text}, {"IdType", type text},
-         {"Total", Int64.Type}, {"Added", Int64.Type}, {"Removed", Int64.Type}, {"IsBaseline", type logical}})
-in
-    Typed
+OrbisWeekEnd =
+VAR d = Date_Orbis[Date]
+VAR FirstSnap =
+    MINX ( FILTER ( ALL ( Orbis_Snap ), Orbis_Snap[Grain] = "W" ), Orbis_Snap[SnapshotDate] )
+VAR NextSnap =
+    MINX ( FILTER ( ALL ( Orbis_Snap ), Orbis_Snap[Grain] = "W" && Orbis_Snap[SnapshotDate] >= d ),
+           Orbis_Snap[SnapshotDate] )
+RETURN
+    SWITCH ( TRUE (),
+        d < FirstSnap,            d - WEEKDAY ( d, 2 ) + 1,   -- snapshots se pehle: normal week
+        NOT ISBLANK ( NextSnap ), NextSnap,                   -- agle snapshot ka bucket
+        d - WEEKDAY ( d, 2 ) + 8 )           -- last snapshot ke baad: agla Monday
+
+
+
+Orbis Grain = {
+    ( "Weekly",  NAMEOF ( 'Date_Orbis'[OrbisWeekLabel] ), 0 ),
+    ( "Monthly", NAMEOF ( 'Date_Orbis'[YearMonth] ),      1 ),
+    ( "Yearly",  NAMEOF ( 'Date_Orbis'[Year] ),           2 ) }
