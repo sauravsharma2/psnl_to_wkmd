@@ -1,80 +1,13 @@
-ALTER TABLE training_sandbox_dev.ownership_er_stats.orbis_snapshot ADD COLUMNS (IsEstimated BOOLEAN);
-UPDATE training_sandbox_dev.ownership_er_stats.orbis_snapshot SET IsEstimated = false;
-
--- Weekly ko 25 Nov se dobara banayenge, isliye W hatao (M aur Y waise hi rahenge)
-DELETE FROM training_sandbox_dev.ownership_er_stats.orbis_snapshot    WHERE Grain = 'W';
-DELETE FROM training_sandbox_dev.ownership_er_stats.orbis_ids_last    WHERE Grain = 'W';
-DELETE FROM training_sandbox_dev.ownership_er_stats.orbis_removed_ids WHERE Grain = 'W';
-
-dbutils.widgets.text("li_version", "")   # backfill ke liye, normally khali
-dbutils.widgets.text("ci_version", "")
-dbutils.widgets.text("snap_date", "")
-
-
-from datetime import date
-if dbutils.widgets.get("snap_date"):
-    today = date.fromisoformat(dbutils.widgets.get("snap_date"))
-
-liv = dbutils.widgets.get("li_version")
-civ = dbutils.widgets.get("ci_version")
-li = "prd_bronze_orbis.orbis.legal_info"   + (f" VERSION AS OF {liv}" if liv else "")
-ci = "prd_bronze_orbis.orbis.contact_info" + (f" VERSION AS OF {civ}" if civ else "")
-
-spark.sql(f"""
-CREATE OR REPLACE TABLE {S}.orbis_ids_stage AS
-SELECT BvD_ID_number, MAX(Country) AS Country, MAX(IdType) AS IdType
-FROM (
-  SELECT l.BvD_ID_number,
-         COALESCE(c.Country_ISO_code, '(null)') AS Country,
-         CASE WHEN l.BvD_ID_number LIKE '%*%' THEN 'Direct ID' ELSE 'IP Source' END AS IdType
-  FROM (SELECT * FROM {li}) l
-  LEFT JOIN (SELECT * FROM {ci}) c ON c.BvD_ID_number = l.BvD_ID_number
-  WHERE l.Information_provider = 'BvD ownership database'
-) t
-GROUP BY BvD_ID_number
-""")
-print(spark.table(f"{S}.orbis_ids_stage").count(), "IDs", "| li:", liv or "latest", "| ci:", civ or "latest")
+Orbis Is Est =
+VAR d = MAX ( Orbis_Snap[SnapshotDate] )
+RETURN IF ( CALCULATE ( COUNTROWS ( Orbis_Snap ),
+                        Orbis_Snap[SnapshotDate] = d,
+                        Orbis_Snap[IsEstimated] = TRUE () ) > 0, 1, 0 )
 
 
 
-
-           {fr}, false
-    FROM k
+Orbis Total Actual    = IF ( [Orbis Is Est] = 0, [Orbis Snap Total] )
 
 
-INSERT INTO training_sandbox_dev.ownership_er_stats.orbis_snapshot
-WITH ids AS (
-  SELECT s.Country, s.IdType,
-         MIN(make_date(CAST(lu.Addition_of_company_in_Orbis_year AS INT),
-                       CAST(lu.Addition_of_company_in_Orbis_month AS INT), 1)) AS AddMonth
-  FROM training_sandbox_dev.ownership_er_stats.orbis_ids_stage s
-  JOIN prd_bronze_orbis.orbis.last_updates lu ON lu.BvD_ID_number = s.BvD_ID_number
-  WHERE lu.Addition_of_company_in_Orbis_year IS NOT NULL
-  GROUP BY s.BvD_ID_number, s.Country, s.IdType),
-m      AS (SELECT Country, IdType, AddMonth, COUNT(*) AS Added FROM ids GROUP BY ALL),
-months AS (SELECT explode(sequence((SELECT MIN(AddMonth) FROM ids), DATE'2026-11-01', INTERVAL 1 MONTH)) AS Mon),
-keys   AS (SELECT DISTINCT Country, IdType FROM ids)
-SELECT last_day(mo.Mon), 'M', k.Country, k.IdType,
-       SUM(COALESCE(m.Added, 0)) OVER (PARTITION BY k.Country, k.IdType ORDER BY mo.Mon),
-       COALESCE(m.Added, 0), NULL, false, true
-FROM keys k CROSS JOIN months mo
-LEFT JOIN m ON m.Country = k.Country AND m.IdType = k.IdType AND m.AddMonth = mo.Mon;
-
-
-
-INSERT INTO training_sandbox_dev.ownership_er_stats.orbis_snapshot
-SELECT SnapshotDate, 'Y', Country, IdType, Total, YAdded, NULL, false, true
-FROM (SELECT *, SUM(Added) OVER (PARTITION BY Country, IdType, YEAR(SnapshotDate)) AS YAdded
-      FROM training_sandbox_dev.ownership_er_stats.orbis_snapshot
-      WHERE Grain = 'M' AND IsEstimated)
-WHERE MONTH(SnapshotDate) = 12;
-
-
-
-SELECT Grain, IsEstimated, MIN(SnapshotDate) AS from_dt, MAX(SnapshotDate) AS to_dt,
-       COUNT(DISTINCT SnapshotDate) AS points
-FROM training_sandbox_dev.ownership_er_stats.orbis_snapshot
-GROUP BY Grain, IsEstimated ORDER BY Grain, IsEstimated;
-
-
+Orbis Total Estimated = IF ( [Orbis Is Est] = 1, [Orbis Snap Total] )
 
