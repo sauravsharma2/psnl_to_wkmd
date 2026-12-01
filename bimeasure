@@ -1,19 +1,62 @@
-OrbisWeekEnd =
-VAR d = Date_Orbis[Date]
-VAR FirstSnap =
-    MINX ( FILTER ( ALL ( Orbis_Snap ), Orbis_Snap[Grain] = "W" ), Orbis_Snap[SnapshotDate] )
-VAR NextSnap =
-    MINX ( FILTER ( ALL ( Orbis_Snap ), Orbis_Snap[Grain] = "W" && Orbis_Snap[SnapshotDate] >= d ),
-           Orbis_Snap[SnapshotDate] )
+Orbis Grain Sel = SELECTEDVALUE ( 'Orbis Grain'[Orbis Grain Order], 0 )
+
+Orbis Grain Code = SWITCH ( [Orbis Grain Sel], 0, "W", 1, "M", "Y" )
+
+
+Orbis Snap Total =
+VAR d  = MAX ( Orbis_Snap[SnapshotDate] )
+VAR g1 = CALCULATE ( MIN ( Orbis_Snap[Grain] ), Orbis_Snap[SnapshotDate] = d )
 RETURN
-    SWITCH ( TRUE (),
-        d < FirstSnap,            d - WEEKDAY ( d, 2 ) + 1,   -- snapshots se pehle: normal week
-        NOT ISBLANK ( NextSnap ), NextSnap,                   -- agle snapshot ka bucket
-        d - WEEKDAY ( d, 2 ) + 8 )           -- last snapshot ke baad: agla Monday
+    CALCULATE ( SUM ( Orbis_Snap[Total] ),
+                Orbis_Snap[SnapshotDate] = d,
+                Orbis_Snap[Grain] = g1 )
+
+
+Orbis Added =
+VAR gc = [Orbis Grain Code]
+RETURN CALCULATE ( SUM ( Orbis_Snap[Added] ), Orbis_Snap[Grain] = gc )
+
+Orbis Removed =
+VAR gc = [Orbis Grain Code]
+RETURN CALCULATE ( SUM ( Orbis_Snap[Removed] ), Orbis_Snap[Grain] = gc )
+
+Orbis Net = [Orbis Added] - [Orbis Removed]
+
+
+Orbis Show In Chart =
+VAR d = MAX ( Date_Orbis[Date] )
+VAR k = MAX ( Date_Orbis[OrbisWeekEnd] )
+VAR FirstW = CALCULATE ( MIN ( Orbis_Snap[SnapshotDate] ), REMOVEFILTERS (), Orbis_Snap[Grain] = "W" )
+VAR LastW  = CALCULATE ( MAX ( Orbis_Snap[SnapshotDate] ), REMOVEFILTERS (), Orbis_Snap[Grain] = "W" )
+VAR FirstM = CALCULATE ( MIN ( Orbis_Snap[SnapshotDate] ), REMOVEFILTERS (), Orbis_Snap[Grain] = "M" )
+VAR FirstY = CALCULATE ( MIN ( Orbis_Snap[SnapshotDate] ), REMOVEFILTERS (), Orbis_Snap[Grain] = "Y" )
+RETURN
+    SWITCH ( [Orbis Grain Sel],
+        0, IF ( k >= FirstW && k <= LastW, 1, 0 ),
+        1, IF ( d >= EOMONTH ( FirstM, -1 ) + 1, 1, 0 ),
+        2, IF ( YEAR ( d ) >= YEAR ( FirstY ), 1, 0 ),
+        0 )
+
+
+Orbis Show In Last 5 =
+VAR d       = MAX ( Date_Orbis[Date] )
+VAR LastAny = CALCULATE ( MAX ( Orbis_Snap[SnapshotDate] ), REMOVEFILTERS () )
+VAR SnapW   = CALCULATE ( MAX ( Orbis_Snap[SnapshotDate] ), REMOVEFILTERS ( Dim_DBCountry ), Orbis_Snap[Grain] = "W" )
+VAR NewerW  = CALCULATE ( DISTINCTCOUNT ( Orbis_Snap[SnapshotDate] ), REMOVEFILTERS (),
+                          Orbis_Snap[Grain] = "W", Orbis_Snap[SnapshotDate] > SnapW )
+VAR MDiff   = DATEDIFF ( d, LastAny, MONTH )
+VAR YDiff   = DATEDIFF ( d, LastAny, YEAR )
+RETURN
+    SWITCH ( [Orbis Grain Sel],
+        0, IF ( NOT ISBLANK ( SnapW ) && NewerW < 5, 1, 0 ),
+        1, IF ( MDiff >= 0 && MDiff < 5 && [Orbis Show In Chart] = 1, 1, 0 ),
+        2, IF ( YDiff >= 0 && YDiff < 5, 1, 0 ),
+        0 )
+
+
+Orbis Top Change Country =
+VAR t = ADDCOLUMNS ( VALUES ( Dim_DBCountry[Country] ), "@chg", ABS ( [Orbis Net] ) )
+RETURN MAXX ( TOPN ( 1, t, [@chg], DESC ), Dim_DBCountry[Country] )
 
 
 
-Orbis Grain = {
-    ( "Weekly",  NAMEOF ( 'Date_Orbis'[OrbisWeekLabel] ), 0 ),
-    ( "Monthly", NAMEOF ( 'Date_Orbis'[YearMonth] ),      1 ),
-    ( "Yearly",  NAMEOF ( 'Date_Orbis'[Year] ),           2 ) }
