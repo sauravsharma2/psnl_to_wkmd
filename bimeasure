@@ -11,3 +11,12 @@ Orbis Total Actual    = IF ( [Orbis Is Est] = 0, [Orbis Snap Total] )
 
 Orbis Total Estimated = IF ( [Orbis Is Est] = 1, [Orbis Snap Total] )
 
+SELECT
+  COUNT(*)                                                     AS ids_today,
+  COUNT(lu.BvD_ID_number)                                      AS found_in_last_updates,
+  COUNT(lu.Addition_of_company_in_Orbis_year)                  AS with_add_month,
+  COUNT(lu.BvD_ID_number) - COUNT(lu.Addition_of_company_in_Orbis_year) AS add_month_blank,
+  COUNT(*) - COUNT(lu.BvD_ID_number)                           AS not_in_last_updates
+FROM training_sandbox_dev.ownership_er_stats.orbis_ids_stage s
+LEFT JOIN prd_bronze_orbis.orbis.last_updates lu
+       ON lu.BvD_ID_number = s.BvD_ID_number;
