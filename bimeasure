@@ -1,7 +1,1 @@
-SELECT '30 Nov' AS v, COUNT(*) FROM prd_bronze_orbis.orbis.legal_info TIMESTAMP AS OF '2026-11-30T16:00:00'
-UNION ALL
-SELECT '25 Nov', COUNT(*) FROM prd_bronze_orbis.orbis.legal_info TIMESTAMP AS OF '2026-11-25T19:00:00'
-UNION ALL
-SELECT '16 Nov', COUNT(*) FROM prd_bronze_orbis.orbis.legal_info TIMESTAMP AS OF '2026-11-16T20:00:00'
-UNION ALL
-SELECT '09 Nov', COUNT(*) FROM prd_bronze_orbis.orbis.legal_info TIMESTAMP AS OF '2026-11-09T18:00:00';
+SELECT COUNT(*) FROM prd_bronze_orbis.orbis.legal_info VERSION AS OF 210;  -- 25 Nov
